@@ -985,6 +985,9 @@ export default function App() {
   const LICENSE_GRACE_DAYS = 30;
   const ALLOW_TEST_LICENSE = ((import.meta as any).env?.VITE_ALLOW_TEST_LICENSE || "") === "1";
   const TEST_LICENSE_KEY = (import.meta as any).env?.VITE_TEST_LICENSE_KEY || "TEST-KEY";
+  const IS_GITHUB_PAGES = typeof window !== "undefined" && window.location.hostname.endsWith("github.io");
+  // Allow TEST-KEY on GitHub Pages when no license server is configured (testing/demo only).
+  const ALLOW_GITHUB_PAGES_TEST_KEY = IS_GITHUB_PAGES && !LICENSE_API_BASE;
 
   // Validate license with server (with offline grace window)
   const validateLicenseWithServer = async (key: string): Promise<boolean> => {
@@ -999,7 +1002,7 @@ export default function App() {
 
 
     // Optional staging/testing license (disabled by default)
-    if (ALLOW_TEST_LICENSE && key === TEST_LICENSE_KEY) {
+    if ((ALLOW_TEST_LICENSE || ALLOW_GITHUB_PAGES_TEST_KEY) && key === TEST_LICENSE_KEY) {
       const validUntil = new Date(Date.now() + LICENSE_GRACE_DAYS * 24 * 60 * 60 * 1000).toISOString();
       const updated = {
         ...(stored || {}),
@@ -1060,7 +1063,8 @@ export default function App() {
 
     if (!LICENSE_API_BASE) {
       // Allow testing without a server only when explicitly enabled at build time.
-      if (ALLOW_TEST_LICENSE && licenseKey.trim() === TEST_LICENSE_KEY) {
+      // Also allow TEST-KEY on GitHub Pages when no license server is configured (demo/testing).
+      if ((ALLOW_TEST_LICENSE || ALLOW_GITHUB_PAGES_TEST_KEY) && licenseKey.trim() === TEST_LICENSE_KEY) {
         const validUntil = new Date(Date.now() + LICENSE_GRACE_DAYS * 24 * 60 * 60 * 1000).toISOString();
         const licenseData = {
           key: licenseKey.trim(),
@@ -1079,7 +1083,7 @@ export default function App() {
         return;
       }
 
-      setLicenseError('Licensing server is not configured (VITE_LICENSE_API_BASE).');
+      setLicenseError('Licensing server is not configured (VITE_LICENSE_API_BASE). For GitHub Pages testing, enter TEST-KEY (supported on github.io builds), or configure VITE_LICENSE_API_BASE for production.');
       return;
     }
 
