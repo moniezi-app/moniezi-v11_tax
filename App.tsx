@@ -853,6 +853,67 @@ export default function App() {
     });
   }, [settings.currencySymbol]);
 
+  // --- Money helpers (cents-safe math to avoid 0.01 rounding issues) ---
+  const toCents = (v: any) => {
+    const n = Number(v);
+    return Number.isFinite(n) ? Math.round((n + Number.EPSILON) * 100) : 0;
+  };
+  const centsToNumber = (c: number) => c / 100;
+
+  const calcDocTotals = (
+    items: Array<{ quantity: number; rate: number }> | undefined,
+    discount?: number,
+    taxRate?: number,
+    shipping?: number
+  ) => {
+    let subtotalC = 0;
+    if (items && items.length) {
+      for (const it of items) {
+        const qty = Number(it.quantity) || 0;
+        const rate = Number(it.rate) || 0;
+        subtotalC += toCents(qty * rate); // round each line to cents first
+      }
+    }
+    const discountC = toCents(discount || 0);
+    const shippingC = toCents(shipping || 0);
+    const taxableC = Math.max(0, subtotalC - discountC);
+    const pct = Number(taxRate) || 0;
+    const taxC = pct ? Math.round((taxableC * pct) / 100) : 0; // taxableC is already cents
+    const totalC = Math.max(0, taxableC + taxC + shippingC);
+    return {
+      subtotal: centsToNumber(subtotalC),
+      discount: centsToNumber(discountC),
+      taxable: centsToNumber(taxableC),
+      tax: centsToNumber(taxC),
+      shipping: centsToNumber(shippingC),
+      total: centsToNumber(totalC),
+    };
+  };
+
+
+
+  const estimateDocTotals = useMemo(() => {
+    if (!selectedEstimateForDoc) return null;
+    return calcDocTotals(
+      (selectedEstimateForDoc.items as any) || [],
+      selectedEstimateForDoc.discount || 0,
+      selectedEstimateForDoc.taxRate || 0,
+      selectedEstimateForDoc.shipping || 0
+    );
+  }, [selectedEstimateForDoc]);
+
+  const invoiceDocTotals = useMemo(() => {
+    if (!selectedInvoiceForDoc) return null;
+    return calcDocTotals(
+      (selectedInvoiceForDoc.items as any) || [],
+      selectedInvoiceForDoc.discount || 0,
+      selectedInvoiceForDoc.taxRate || 0,
+      0
+    );
+  }, [selectedInvoiceForDoc]);
+
+
+
   // Tax Planner Calculations (2026)
   const plannerResults = useMemo(() => {
       const income = Number(plannerData.income) || 0;
@@ -2631,7 +2692,10 @@ TIMELINE: Assumes 48-72hr feedback turnaround.`,
     setInvoices(demoInvoicesFixed as Invoice[]);
 
     setClients(demoClients);
-    setEstimates(demoEstimates);
+    setEstimates(demoEstimates.map(e => {
+      const t = calcDocTotals(e.items as any, e.discount || 0, e.taxRate || 0, e.shipping || 0);
+      return { ...e, subtotal: t.subtotal, amount: t.total } as Estimate;
+    }));
     setSettings({ ...demo.settings });
     setTaxPayments([...(demo.taxPayments || [])] as TaxPayment[]);
     setSeedSuccess(true); showToast("Demo data loaded successfully!", "success"); setCurrentPage(Page.Dashboard); setTimeout(() => setSeedSuccess(false), 2000);
@@ -2759,9 +2823,9 @@ TIMELINE: Assumes 48-72hr feedback turnaround.`,
     let totalAmount = 0;
     let subtotal = 0;
     if (data.items && data.items.length > 0) {
-        subtotal = data.items.reduce((sum, item) => sum + (item.quantity * item.rate), 0);
-        const taxable = Math.max(0, subtotal - (data.discount || 0));
-        totalAmount = Math.max(0, taxable + (taxable * ((data.taxRate || 0) / 100)) + (data.shipping || 0));
+        const t = calcDocTotals(data.items as any, data.discount || 0, data.taxRate || 0, data.shipping || 0);
+        subtotal = t.subtotal;
+        totalAmount = t.total;
     } else {
         totalAmount = Number(data.amount) || 0;
         subtotal = totalAmount;
@@ -4648,11 +4712,11 @@ html:not(.dark) .divide-slate-200 > :not([hidden]) ~ :not([hidden]) { border-col
                     </div>
 <div className="flex justify-end mt-4 mb-8 z-10 relative">
                         <div className="w-full sm:w-5/12 space-y-3">
-                            <div className="flex justify-between text-sm"><span className="font-bold text-gray-700">Subtotal</span><span className="font-bold text-gray-900">{formatCurrency.format(selectedEstimateForDoc.subtotal || selectedEstimateForDoc.amount)}</span></div>
+                            <div className="flex justify-between text-sm"><span className="font-bold text-gray-700">Subtotal</span><span className="font-bold text-gray-900">{formatCurrency.format(((estimateDocTotals?.subtotal ?? selectedEstimateForDoc.subtotal ?? selectedEstimateForDoc.amount) || 0))}</span></div>
                             {selectedEstimateForDoc.discount ? (<div className="flex justify-between text-sm text-emerald-600"><span className="font-bold">Discount</span><span className="font-bold">-{formatCurrency.format(selectedEstimateForDoc.discount)}</span></div>) : null}
-                            {selectedEstimateForDoc.taxRate ? (<div className="flex justify-between text-sm"><span className="font-bold text-gray-700">Tax ({selectedEstimateForDoc.taxRate}%)</span><span className="font-bold text-gray-900">{formatCurrency.format(((selectedEstimateForDoc.subtotal || 0) - (selectedEstimateForDoc.discount || 0)) * (selectedEstimateForDoc.taxRate / 100))}</span></div>) : null}
+                            {selectedEstimateForDoc.taxRate ? (<div className="flex justify-between text-sm"><span className="font-bold text-gray-700">Tax ({selectedEstimateForDoc.taxRate}%)</span><span className="font-bold text-gray-900">{formatCurrency.format(((estimateDocTotals?.tax ?? 0)))}</span></div>) : null}
                             <div className="h-px bg-gray-900 my-2"></div>
-                            <div className="flex justify-between items-end"><span className="font-extrabold text-base text-gray-900 uppercase tracking-wider">Estimated Total</span><span className="font-extrabold text-xl text-gray-900">{formatCurrency.format(selectedEstimateForDoc.amount)}</span></div>
+                            <div className="flex justify-between items-end"><span className="font-extrabold text-base text-gray-900 uppercase tracking-wider">Estimated Total</span><span className="font-extrabold text-xl text-gray-900">{formatCurrency.format(((estimateDocTotals?.total ?? selectedEstimateForDoc.amount) || 0))}</span></div>
                         </div>
                     </div>
 
