@@ -85,6 +85,7 @@ import { Page, Transaction, Invoice, Estimate, Client, ClientStatus, UserSetting
 import { CATS_IN, CATS_OUT, CATS_BILLING, DEFAULT_PAY_PREFS, DB_KEY, TAX_CONSTANTS, TAX_PLANNER_2026, getFreshDemoData } from './constants';
 import InsightsDashboard from './InsightsDashboard';
 import { getInsightCount } from './services/insightsEngine';
+import { putReceiptBlob, getReceiptBlob, deleteReceiptBlob, dataUrlToBlob, blobToDataUrl } from './services/receiptStore';
 // --- Utility: UUID Generator ---
 const generateId = (prefix: string) => {
   if (typeof crypto !== 'undefined' && crypto.randomUUID) {
@@ -121,7 +122,8 @@ const generateDocNumber = (prefix: 'INV' | 'EST', existingDocs: { number?: strin
 const normalize = (s: string) => (s || '').trim().toLowerCase();
 
 // --- Utility: Image Compressor ---
-const compressReceiptImage = (file: File): Promise<string> => {
+// Returns BOTH a preview DataURL (for UI) and a Blob (for safe IndexedDB storage)
+const compressReceiptImage = (file: File): Promise<{ dataUrl: string; blob: Blob; mimeType: string }> => {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.readAsDataURL(file);
@@ -132,22 +134,37 @@ const compressReceiptImage = (file: File): Promise<string> => {
         const canvas = document.createElement('canvas');
         const MAX_WIDTH = 800; // Limit width to 800px
         const scaleSize = MAX_WIDTH / img.width;
+
         // Only scale down if image is larger than max width
         const width = img.width > MAX_WIDTH ? MAX_WIDTH : img.width;
         const height = img.width > MAX_WIDTH ? img.height * scaleSize : img.height;
-        
+
         canvas.width = width;
         canvas.height = height;
+
         const ctx = canvas.getContext('2d');
-        ctx?.drawImage(img, 0, 0, canvas.width, canvas.height);
-        // Compress to JPEG with 0.6 quality
-        resolve(canvas.toDataURL('image/jpeg', 0.6)); 
+        if (!ctx) return reject(new Error('Canvas context unavailable'));
+
+        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+
+        const mimeType = 'image/jpeg';
+        const quality = 0.6;
+
+        // Preview for UI
+        const dataUrl = canvas.toDataURL(mimeType, quality);
+
+        // Blob for IndexedDB storage
+        canvas.toBlob((blob) => {
+          if (!blob) return reject(new Error('Failed to create image blob'));
+          resolve({ dataUrl, blob, mimeType });
+        }, mimeType, quality);
       };
       img.onerror = (err) => reject(err);
     };
     reader.onerror = (err) => reject(err);
   });
 };
+
 
 // --- Utility: Download Receipt ---
 const downloadReceiptToDevice = (dataUrl: string) => {
@@ -638,57 +655,6 @@ export default function App() {
   const [isValidatingLicense, setIsValidatingLicense] = useState(false);
   const [licenseInfo, setLicenseInfo] = useState<{ email?: string; purchaseDate?: string; } | null>(null);
 
-  // Hidden dev mode toggle - Press Ctrl+Shift+D OR tap logo 5 times on mobile
-  const [devTapCount, setDevTapCount] = useState(0);
-  const devTapTimer = useRef<NodeJS.Timeout | null>(null);
-
-  const handleDevTap = () => {
-    setDevTapCount(prev => {
-      const newCount = prev + 1;
-      // Reset after 2 seconds of no taps
-      if (devTapTimer.current) clearTimeout(devTapTimer.current);
-      devTapTimer.current = setTimeout(() => setDevTapCount(0), 2000);
-      
-      if (newCount >= 5) {
-        // Activate dev mode
-        const devLicense = {
-          key: 'HIDDEN-DEV-' + Date.now(),
-          email: 'dev@moniezi.app',
-          purchaseDate: new Date().toISOString(),
-          validated: true,
-          activatedAt: new Date().toISOString(),
-        };
-        localStorage.setItem(LICENSE_STORAGE_KEY, JSON.stringify(devLicense));
-        setIsLicenseValid(true);
-        setLicenseInfo({ email: 'dev@moniezi.app', purchaseDate: new Date().toISOString() });
-        console.log('🔓 Dev mode activated!');
-        return 0;
-      }
-      return newCount;
-    });
-  };
-
-  useEffect(() => {
-    const handleKeyPress = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key === 'D') {
-        e.preventDefault();
-        const devLicense = {
-          key: 'HIDDEN-DEV-' + Date.now(),
-          email: 'dev@moniezi.app',
-          purchaseDate: new Date().toISOString(),
-          validated: true,
-          activatedAt: new Date().toISOString(),
-        };
-        localStorage.setItem(LICENSE_STORAGE_KEY, JSON.stringify(devLicense));
-        setIsLicenseValid(true);
-        setLicenseInfo({ email: 'dev@moniezi.app', purchaseDate: new Date().toISOString() });
-        console.log('🔓 Dev mode activated!');
-      }
-    };
-    window.addEventListener('keydown', handleKeyPress);
-    return () => window.removeEventListener('keydown', handleKeyPress);
-  }, []);
-
   const [transactions, setTransactions] = useState<Transaction[]>([]);
   const [invoices, setInvoices] = useState<Invoice[]>([]);
   const [estimates, setEstimates] = useState<Estimate[]>([]);
@@ -709,6 +675,56 @@ export default function App() {
   const [customCategories, setCustomCategories] = useState<CustomCategories>({ income: [], expense: [], billing: [] });
   const [taxPayments, setTaxPayments] = useState<TaxPayment[]>([]);
   const [receipts, setReceipts] = useState<ReceiptType[]>([]);
+  // Receipt image URLs (runtime-only). Stored images live in IndexedDB.
+  const [receiptPreviewUrls, setReceiptPreviewUrls] = useState<Record<string, string>>({});
+
+  // Prefetch receipt URLs whenever receipts change
+  useEffect(() => {
+    let cancelled = false;
+
+    const hydrate = async () => {
+      const updates: Record<string, string> = {};
+      for (const r of receipts) {
+        if (receiptPreviewUrls[r.id]) continue;
+        const rec = await getReceiptBlob(r.imageKey || r.id);
+        if (rec?.blob) {
+          const url = URL.createObjectURL(rec.blob);
+          updates[r.id] = url;
+        }
+      }
+      if (cancelled) {
+        Object.values(updates).forEach(u => URL.revokeObjectURL(u));
+        return;
+      }
+      if (Object.keys(updates).length > 0) {
+        setReceiptPreviewUrls(prev => ({ ...prev, ...updates }));
+      }
+    };
+
+    hydrate();
+
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [receipts]);
+
+  const handleDownloadReceipt = useCallback(async (receiptId: string) => {
+    try {
+      const rec = await getReceiptBlob(receiptId);
+      if (!rec) {
+        showToast("Receipt image is missing.", "error");
+        return;
+      }
+      const dataUrl = await blobToDataUrl(rec.blob);
+      downloadReceiptToDevice(dataUrl);
+      showToast("Downloaded to device", "success");
+    } catch (e) {
+      console.error(e);
+      showToast("Failed to download receipt.", "error");
+    }
+  }, []);
+
 
   // Clients / Leads (Lightweight CRM)
   const [clientSearch, setClientSearch] = useState('');
@@ -789,6 +805,7 @@ export default function App() {
 
   // Scan Receipt State
   const [scanPreview, setScanPreview] = useState<string | null>(null);
+  const [scanPreviewBlob, setScanPreviewBlob] = useState<Blob | null>(null);
   const [viewingReceipt, setViewingReceipt] = useState<ReceiptType | null>(null);
   const scanInputRef = useRef<HTMLInputElement>(null);
 
@@ -963,41 +980,76 @@ export default function App() {
     checkStoredLicense();
   }, []);
 
-  // Validate license with Cloudflare Worker
+  // License configuration (set VITE_LICENSE_API_BASE in your build environment)
+  const LICENSE_API_BASE = (import.meta as any).env?.VITE_LICENSE_API_BASE || "";
+  const LICENSE_GRACE_DAYS = 30;
+  const ALLOW_TEST_LICENSE = ((import.meta as any).env?.VITE_ALLOW_TEST_LICENSE || "") === "1";
+  const TEST_LICENSE_KEY = (import.meta as any).env?.VITE_TEST_LICENSE_KEY || "TEST-KEY";
+
+  // Validate license with server (with offline grace window)
   const validateLicenseWithServer = async (key: string): Promise<boolean> => {
-    // If key starts with HIDDEN-DEV, it's a dev bypass - allow it
-    if (key.startsWith('HIDDEN-DEV-')) {
+    const storedRaw = localStorage.getItem(LICENSE_STORAGE_KEY);
+    const stored = storedRaw ? (() => { try { return JSON.parse(storedRaw); } catch { return null; } })() : null;
+
+    const honorGraceIfValid = () => {
+      if (!stored || stored.key !== key) return false;
+      const validUntil = stored.validUntil ? new Date(stored.validUntil).getTime() : 0;
+      return validUntil && Date.now() < validUntil;
+    };
+
+
+    // Optional staging/testing license (disabled by default)
+    if (ALLOW_TEST_LICENSE && key === TEST_LICENSE_KEY) {
+      const validUntil = new Date(Date.now() + LICENSE_GRACE_DAYS * 24 * 60 * 60 * 1000).toISOString();
+      const updated = {
+        ...(stored || {}),
+        key,
+        email: stored?.email || "test@moniezi.local",
+        purchaseDate: stored?.purchaseDate || new Date().toISOString(),
+        lastValidatedAt: new Date().toISOString(),
+        validUntil,
+      };
+      localStorage.setItem(LICENSE_STORAGE_KEY, JSON.stringify(updated));
       return true;
     }
-    
+
+    if (!LICENSE_API_BASE) {
+      return honorGraceIfValid();
+    }
+
     try {
-      // Replace with your Cloudflare Worker URL
-      const WORKER_URL = 'https://license.yourdomain.workers.dev/validate';
-      
-      const response = await fetch(WORKER_URL, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+      const url = LICENSE_API_BASE.replace(/\/$/, "") + "/validate";
+      const response = await fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ license_key: key }),
       });
-      
-      if (!response.ok) return false;
-      
+
+      if (!response.ok) return honorGraceIfValid();
+
       const data = await response.json();
-      return data.valid === true;
-    } catch (error) {
-      console.error('License validation error:', error);
-      // If network error and we have a stored license, check if it's a dev key
-      const stored = localStorage.getItem(LICENSE_STORAGE_KEY);
-      if (stored) {
-        const parsed = JSON.parse(stored);
-        // Only allow offline use for dev keys
-        if (parsed.key && parsed.key.startsWith('HIDDEN-DEV-')) {
-          return true;
-        }
+      const ok = data.valid === true;
+
+      if (ok) {
+        const validUntil = new Date(Date.now() + LICENSE_GRACE_DAYS * 24 * 60 * 60 * 1000).toISOString();
+        const updated = {
+          ...(stored || {}),
+          key,
+          email: data.email || stored?.email || "",
+          purchaseDate: data.purchaseDate || stored?.purchaseDate || "",
+          lastValidatedAt: new Date().toISOString(),
+          validUntil,
+        };
+        localStorage.setItem(LICENSE_STORAGE_KEY, JSON.stringify(updated));
       }
-      return false;
+
+      return ok;
+    } catch (error) {
+      console.error("License validation error:", error);
+      return honorGraceIfValid();
     }
   };
+
 
   // Handle license activation
   const handleActivateLicense = async () => {
@@ -1006,12 +1058,37 @@ export default function App() {
       return;
     }
 
+    if (!LICENSE_API_BASE) {
+      // Allow testing without a server only when explicitly enabled at build time.
+      if (ALLOW_TEST_LICENSE && licenseKey.trim() === TEST_LICENSE_KEY) {
+        const validUntil = new Date(Date.now() + LICENSE_GRACE_DAYS * 24 * 60 * 60 * 1000).toISOString();
+        const licenseData = {
+          key: licenseKey.trim(),
+          email: 'test@moniezi.local',
+          purchaseDate: new Date().toISOString(),
+          validated: true,
+          activatedAt: new Date().toISOString(),
+          lastValidatedAt: new Date().toISOString(),
+          validUntil,
+        };
+        localStorage.setItem(LICENSE_STORAGE_KEY, JSON.stringify(licenseData));
+        setLicenseInfo({ email: licenseData.email, purchaseDate: licenseData.purchaseDate });
+        setIsLicenseValid(true);
+        setShowLicenseModal(false);
+        showToast("Test license activated", "success");
+        return;
+      }
+
+      setLicenseError('Licensing server is not configured (VITE_LICENSE_API_BASE).');
+      return;
+    }
+
     setIsValidatingLicense(true);
     setLicenseError('');
 
     try {
       // Replace with your Cloudflare Worker URL
-      const WORKER_URL = 'https://license.yourdomain.workers.dev/activate';
+      const WORKER_URL = LICENSE_API_BASE.replace(/\/$/, '') + '/activate';
       
       const response = await fetch(WORKER_URL, {
         method: 'POST',
@@ -1023,12 +1100,15 @@ export default function App() {
 
       if (response.ok && data.valid) {
         // Store license info
+        const validUntil = new Date(Date.now() + LICENSE_GRACE_DAYS * 24 * 60 * 60 * 1000).toISOString();
         const licenseData = {
           key: licenseKey.trim(),
           email: data.email || '',
           purchaseDate: data.purchase_date || new Date().toISOString(),
           validated: true,
           activatedAt: new Date().toISOString(),
+          lastValidatedAt: new Date().toISOString(),
+          validUntil,
         };
         localStorage.setItem(LICENSE_STORAGE_KEY, JSON.stringify(licenseData));
         
@@ -1154,613 +1234,116 @@ export default function App() {
   }, [clients]);
 
   useEffect(() => {
-    const saved = localStorage.getItem(DB_KEY);
-    if (saved) {
-      try {
-        const parsed = JSON.parse(saved);
-        setTransactions(parsed.transactions || []);
-        setInvoices(parsed.invoices || []);
-        setEstimates(parsed.estimates || []);
-        setClients(parsed.clients || []);
-        const defaultMethod: TaxEstimationMethod = parsed.settings?.taxEstimationMethod || 'custom'; 
+    let cancelled = false;
+
+    const load = async () => {
+      const saved = localStorage.getItem(DB_KEY);
+
+      const applyDefaults = (parsedSettings: any) => {
+        const defaultMethod: TaxEstimationMethod = parsedSettings?.taxEstimationMethod || 'custom';
         setSettings({
-            businessName: "My Business",
-            ownerName: "Owner",
-            payPrefs: DEFAULT_PAY_PREFS,
-            taxRate: 22,
-            stateTaxRate: 0,
-            taxEstimationMethod: defaultMethod,
-            filingStatus: 'single',
-            currencySymbol: '$',
-            showLogoOnInvoice: true,
-            logoAlignment: 'left',
-            brandColor: '#2563eb',
-            ...parsed.settings
-        });
-        setCustomCategories({
-            income: parsed.customCategories?.income || [],
-            expense: parsed.customCategories?.expense || [],
-            billing: parsed.customCategories?.billing || []
-        });
-        setTaxPayments(parsed.taxPayments || []);
-        setReceipts(parsed.receipts || []);
-      } catch (e) {
-        console.error("Error loading data", e);
-        showToast("Failed to load saved data.", "error");
-      }
-    } else {
-        // First run (no saved DB): seed demo data so the app is never “empty/blank”
-        // when viewed by a buyer on GitHub Pages.
-        const demo = getFreshDemoData();
-
-        // --- Demo Clients + Estimates (V7) ---
-        const toISO = (d: Date) => d.toISOString().split('T')[0];
-        const today = new Date();
-        const daysAgo = (n: number) => new Date(today.getTime() - n * 24 * 60 * 60 * 1000);
-        const daysFromNow = (n: number) => new Date(today.getTime() + n * 24 * 60 * 60 * 1000);
-
-        const demoClients: Client[] = [
-          {
-            id: 'cli_demo_1',
-            name: 'Kenny Barria',
-            company: 'KB Landscaping',
-            email: 'kenny@kblandscaping.com',
-            phone: '(305) 555-0198',
-            address: '12 Palm St, Miami, FL 33101',
-            status: 'lead',
-            createdAt: toISO(daysAgo(45)),
-            updatedAt: toISO(daysAgo(2)),
-          },
-          {
-            id: 'cli_demo_2',
-            name: 'Sophia Stanley',
-            company: 'Stanley Studio',
-            email: 'sophia@stanleystudio.co',
-            phone: '(512) 555-0234',
-            address: '88 Market Ave, Suite 200, Austin, TX 78701',
-            status: 'lead',
-            createdAt: toISO(daysAgo(30)),
-            updatedAt: toISO(daysAgo(3)),
-          },
-          {
-            id: 'cli_demo_3',
-            name: 'Jimmy Wilson',
-            company: 'Wilson Renovations',
-            email: 'jimmy@wilsonreno.com',
-            phone: '(619) 555-0142',
-            address: '5 Harbor Rd, San Diego, CA 92101',
-            status: 'client',
-            createdAt: toISO(daysAgo(120)),
-            updatedAt: toISO(daysAgo(1)),
-          },
-          {
-            id: 'cli_demo_4',
-            name: 'Rich Richards',
-            company: 'Richards Consulting',
-            email: 'rich@richardsconsulting.com',
-            phone: '(212) 555-0187',
-            address: '101 King St, Floor 15, New York, NY 10005',
-            status: 'inactive',
-            createdAt: toISO(daysAgo(300)),
-            updatedAt: toISO(daysAgo(45)),
-          },
-          {
-            id: 'cli_demo_5',
-            name: 'Maria Chen',
-            company: 'Chen Tech Solutions',
-            email: 'maria@chentech.io',
-            phone: '(415) 555-0321',
-            address: '500 Tech Blvd, San Francisco, CA 94107',
-            status: 'lead',
-            createdAt: toISO(daysAgo(5)),
-            updatedAt: toISO(daysAgo(1)),
-            notes: 'Referred by Jimmy Wilson. Interested in e-commerce site.',
-          },
-        ];
-
-        const demoEstimates: Estimate[] = [
-          {
-            id: 'est_demo_1',
-            number: 'EST-2501-0001',
-            clientId: 'cli_demo_3',
-            client: 'Jimmy Wilson',
-            clientCompany: 'Wilson Renovations',
-            clientEmail: 'jimmy@wilsonreno.com',
-            clientPhone: '(619) 555-0142',
-            clientAddress: '5 Harbor Rd, San Diego, CA 92101',
-            projectTitle: 'Master Bathroom Complete Renovation',
-            scopeOfWork: `PROJECT OVERVIEW
-Full renovation of the master bathroom (approx. 85 sq ft) including all fixtures, plumbing, and finishes.
-
-DEMOLITION & PREP
-• Remove and dispose of existing vanity, toilet, and all fixtures
-• Disconnect and cap existing plumbing lines
-• Protect adjacent flooring and walls during work
-• Daily cleanup and debris removal
-
-PLUMBING WORK
-• Install new water supply lines for vanity and toilet
-• Relocate drain for new vanity position (per approved layout)
-• Install new shut-off valves
-• Pressure test all connections
-• Final plumbing inspection coordination
-
-FIXTURE INSTALLATION
-• 36" floating vanity with undermount sink (client to select from provided options)
-• Kohler Highline comfort height toilet
-• Single-handle widespread faucet in brushed nickel
-• New supply lines and P-trap
-• Wax ring and toilet mounting hardware
-
-FINISHING
-• Caulk all fixtures with mildew-resistant silicone
-• Install new toilet paper holder and towel bar (included)
-• Final walkthrough and demonstration of all fixtures
-• 1-year workmanship warranty on all labor`,
-            timeline: '5-7 business days',
-            exclusions: `• Tile work / flooring (can quote separately)
-• Electrical modifications or new outlets
-• Drywall repair beyond fixture areas
-• Permit fees (if required by city)
-• Painting or wall finishing
-• Medicine cabinet or mirrors
-• Ventilation / exhaust fan work`,
-            acceptanceTerms: 'To accept this estimate, please reply "APPROVED" to this email or sign and return. Work scheduled within 2 weeks of deposit.',
-            category: 'Service',
-            description: 'Bathroom repair + fixture replacement',
-            date: toISO(daysAgo(12)),
-            validUntil: toISO(daysFromNow(2)),
-            status: 'accepted',
-            sentAt: toISO(daysAgo(10)),
-            followUpDate: toISO(daysAgo(3)),
-            followUpCount: 1,
-            lastFollowUp: toISO(daysAgo(5)),
-            items: [
-              { id: 'e1_i1', description: 'Labor - Demolition (4 hrs @ $95/hr)', quantity: 4, rate: 95 },
-              { id: 'e1_i2', description: 'Labor - Plumbing rough-in (6 hrs @ $95/hr)', quantity: 6, rate: 95 },
-              { id: 'e1_i3', description: 'Labor - Fixture installation (4 hrs @ $95/hr)', quantity: 4, rate: 95 },
-              { id: 'e1_i4', description: '36" Floating Vanity w/ Undermount Sink', quantity: 1, rate: 680 },
-              { id: 'e1_i5', description: 'Kohler Highline Comfort Height Toilet', quantity: 1, rate: 320 },
-              { id: 'e1_i6', description: 'Widespread Faucet (Brushed Nickel)', quantity: 1, rate: 185 },
-              { id: 'e1_i7', description: 'Supply lines, valves, hardware kit', quantity: 1, rate: 95 },
-              { id: 'e1_i8', description: 'Towel bar + TP holder set', quantity: 1, rate: 65 },
-            ],
-            subtotal: 2675,
-            discount: 150,
-            taxRate: 8,
-            shipping: 0,
-            amount: Math.round((2525 + 2525 * 0.08) * 100) / 100,
-            notes: `Thank you for choosing Wilson Renovations! 
-
-All materials include manufacturer warranty. Labor covered by our 1-year workmanship guarantee.
-
-Questions? Call Jimmy directly at (619) 555-0142.`,
-            terms: `PAYMENT TERMS
-• 50% deposit required to schedule work and order materials
-• Remaining 50% due upon completion and final walkthrough
-• Accepted payment: Check, Zelle, or Credit Card (+3% fee)
-
-CHANGE ORDERS
-Any work outside this scope will be quoted separately and requires written approval before proceeding.
-
-SCHEDULING
-Work will begin within 2 weeks of deposit receipt, subject to material availability.`,
-            poNumber: 'WR-2025-1027',
-          },
-          {
-            id: 'est_demo_2',
-            number: 'EST-2501-0002',
-            clientId: 'cli_demo_1',
-            client: 'Kenny Barria',
-            clientCompany: 'KB Landscaping',
-            clientEmail: 'kenny@kblandscaping.com',
-            clientPhone: '(305) 555-0198',
-            clientAddress: '12 Palm St, Miami, FL 33101',
-            projectTitle: 'Premium Monthly Lawn Care Package',
-            scopeOfWork: `WEEKLY SERVICES (Every Thursday, weather permitting)
-• Complete lawn mowing with professional-grade equipment
-• Precise edging along all walkways, driveways, and beds
-• String trimming around trees, fences, and obstacles
-• Blowing of all clippings from hard surfaces
-
-MONTHLY SERVICES
-• Hedge and shrub trimming (up to 6ft height)
-• Bed edging and definition
-• Weed control treatment (pre-emergent + spot treatment)
-• Irrigation system inspection and minor adjustments
-
-INCLUDED WITH EVERY VISIT
-• Green waste removal and disposal
-• Visual inspection for pest/disease issues
-• Photo documentation of completed work (via app)
-• Direct communication with assigned crew lead
-
-SEASONAL EXTRAS (Included quarterly)
-• Deep edge renovation (Spring/Fall)
-• Shrub shaping and detail pruning
-• Mulch redistribution in beds`,
-            timeline: 'Ongoing service - Monthly billing cycle',
-            exclusions: `• Tree trimming above 6ft (requires separate quote)
-• Major landscaping changes or new plantings
-• Pest control treatments (can refer trusted partner)
-• Fertilization program (available as add-on: $45/month)
-• Irrigation repairs beyond minor adjustments
-• Hurricane cleanup or storm damage
-• Sod replacement or lawn renovation`,
-            acceptanceTerms: 'Sign below and return to begin service. First visit scheduled within 5 business days of approval.',
-            category: 'Service',
-            description: 'Monthly lawn maintenance (4 visits)',
-            date: toISO(daysAgo(8)),
-            validUntil: toISO(daysFromNow(6)),
-            status: 'sent',
-            sentAt: toISO(daysAgo(7)),
-            followUpDate: toISO(daysAgo(0)),
-            followUpCount: 0,
-            items: [
-              { id: 'e2_i1', description: 'Weekly mowing, edging & blowing (4 visits)', quantity: 4, rate: 85 },
-              { id: 'e2_i2', description: 'Monthly hedge & shrub trimming', quantity: 1, rate: 120 },
-              { id: 'e2_i3', description: 'Weed control treatment', quantity: 1, rate: 65 },
-              { id: 'e2_i4', description: 'Irrigation inspection & adjustment', quantity: 1, rate: 45 },
-              { id: 'e2_i5', description: 'Green waste removal (included)', quantity: 1, rate: 0 },
-            ],
-            subtotal: 560,
-            discount: 60,
-            taxRate: 0,
-            shipping: 0,
-            amount: 500,
-            notes: `Welcome to KB Landscaping! Your dedicated crew lead is Miguel - he'll text you before each visit.
-
-FIRST MONTH BONUS: Complimentary irrigation system audit (normally $75 value).
-
-Service day: Thursdays between 8am-2pm. We'll notify you if weather delays are needed.`,
-            terms: `BILLING
-• Monthly invoices sent on the 1st
-• Payment due within 7 days
-• Auto-pay available (5% discount)
-
-CANCELLATION
-• Cancel anytime with 7 days written notice
-• No long-term contracts required
-
-SERVICE GUARANTEE
-• Not satisfied? We'll return within 48 hours to make it right
-• Rain delays rescheduled to next available day`,
-          },
-          {
-            id: 'est_demo_3',
-            number: 'EST-2501-0003',
-            clientId: 'cli_demo_2',
-            client: 'Sophia Stanley',
-            clientCompany: 'Stanley Studio',
-            clientEmail: 'sophia@stanleystudio.co',
-            clientPhone: '(512) 555-0234',
-            clientAddress: '88 Market Ave, Suite 200\nAustin, TX 78701',
-            projectTitle: 'Complete Brand Identity System',
-            scopeOfWork: `PHASE 1: DISCOVERY & STRATEGY (Week 1)
-• 90-minute brand discovery session (video call)
-• Competitor analysis (5 key competitors)
-• Target audience definition and persona development
-• Brand positioning statement
-• Creative brief documentation
-
-PHASE 2: VISUAL DIRECTION (Week 1-2)
-• 2 distinct moodboards with color, typography, and imagery direction
-• Presentation of visual directions
-• Feedback session and direction selection
-• Refinement of chosen direction
-
-PHASE 3: LOGO DESIGN (Week 2-3)
-• 3 unique logo concepts based on approved direction
-• Presentation with rationale for each concept
-• 2 rounds of revisions on selected concept
-• Final logo in horizontal, stacked, and icon variations
-• Black, white, and full-color versions
-
-PHASE 4: BRAND SYSTEM (Week 3)
-• Primary and secondary color palette with hex/RGB/CMYK values
-• Typography system (2 fonts: heading + body)
-• Brand pattern or texture element
-• Photography style guidelines
-• Basic iconography style
-
-PHASE 5: DELIVERABLES
-• Brand Guidelines PDF (20-25 pages)
-• Logo files: AI, EPS, SVG, PNG (all variations)
-• Font files or links to purchase/download
-• Color palette file for design software
-• 1-hour handoff call to walk through all assets`,
-            timeline: '3 weeks from deposit to final delivery',
-            exclusions: `• Website design or development
-• Business card or stationery design
-• Social media templates
-• Marketing collateral (brochures, flyers)
-• Photography or video production
-• Copywriting or tagline development
-• Trademark research or registration
-• Print production or management`,
-            acceptanceTerms: 'To begin, pay 50% deposit via the invoice link that will be sent upon approval. Reply "APPROVED" to this email to proceed.',
-            category: 'Design',
-            description: 'Brand kit design (logo, colors, typography)',
-            date: toISO(daysAgo(3)),
-            validUntil: toISO(daysFromNow(11)),
-            status: 'draft',
-            items: [
-              { id: 'e3_i1', description: 'Brand Discovery & Strategy Session', quantity: 1, rate: 450 },
-              { id: 'e3_i2', description: 'Visual Direction & Moodboards (2)', quantity: 1, rate: 350 },
-              { id: 'e3_i3', description: 'Logo Design (3 concepts)', quantity: 1, rate: 1200 },
-              { id: 'e3_i4', description: 'Revision Rounds (2 included)', quantity: 2, rate: 150 },
-              { id: 'e3_i5', description: 'Brand System Development', quantity: 1, rate: 400 },
-              { id: 'e3_i6', description: 'Brand Guidelines Document', quantity: 1, rate: 350 },
-              { id: 'e3_i7', description: 'Final File Preparation & Handoff', quantity: 1, rate: 200 },
-            ],
-            subtotal: 3250,
-            discount: 250,
-            taxRate: 0,
-            shipping: 0,
-            amount: 3000,
-            notes: `Hi Sophia! I'm so excited to work on Stanley Studio's brand identity. 
-
-Based on our initial conversation, I think we can create something really special that captures your modern, approachable aesthetic while standing out in the Austin market.
-
-I've included a small discount as a thank you for the referral from Jimmy!`,
-            terms: `PAYMENT SCHEDULE
-• 50% deposit to begin ($1,500)
-• 50% final payment before file delivery ($1,500)
-
-REVISIONS
-• 2 revision rounds included in logo phase
-• Additional revisions: $75/hour
-
-TIMELINE
-• 3-week timeline begins after deposit clears
-• Delays in feedback may extend timeline
-• Rush delivery available (+25%)
-
-OWNERSHIP
-• Full rights transfer upon final payment
-• I retain right to display in portfolio`,
-          },
-          {
-            id: 'est_demo_4',
-            number: 'EST-2501-0004',
-            clientId: 'cli_demo_4',
-            client: 'Rich Richards',
-            clientCompany: 'Richards Consulting',
-            clientEmail: 'rich@richardsconsulting.com',
-            clientPhone: '(212) 555-0187',
-            clientAddress: '101 King St, Floor 15\nNew York, NY 10005',
-            projectTitle: 'Executive Leadership Strategy Workshop',
-            scopeOfWork: `PRE-WORKSHOP PREPARATION (2 weeks before)
-• Stakeholder interviews (3 x 45-min sessions with key executives)
-• Review of existing strategic documents and market data
-• Preparation of custom workshop materials
-• Pre-workshop survey to all participants
-• Logistics coordination with your admin team
-
-WORKSHOP DAY (8 hours on-site)
-Morning Session (9am - 12pm)
-• Opening: Alignment on objectives and ground rules
-• Exercise 1: Vision clarification and future-state mapping
-• Exercise 2: SWOT analysis with structured facilitation
-• Break + networking
-
-Afternoon Session (1pm - 5pm)  
-• Exercise 3: Competitive positioning deep-dive
-• Exercise 4: Strategic priority ranking and resource allocation
-• Exercise 5: 90-day action planning with owners and deadlines
-• Closing: Commitments and next steps
-
-POST-WORKSHOP DELIVERABLES (Within 2 weeks)
-• Executive Summary Report (10-15 pages)
-• Strategic Roadmap visualization (1-page)
-• Prioritized initiative list with success metrics
-• Photo documentation of all workshop outputs
-• 60-minute follow-up call to review and refine`,
-            timeline: '1-day workshop + 2 weeks for deliverables',
-            exclusions: `• Implementation consulting or project management
-• Ongoing advisory or coaching
-• Travel expenses outside NYC metro
-• Participant travel or accommodation
-• Catering or venue (client provides)
-• Change management support
-• Individual executive coaching
-• Market research or data acquisition`,
-            acceptanceTerms: 'Confirm your preferred workshop date and pay the deposit to secure booking. Popular dates book 3-4 weeks out.',
-            category: 'Consulting',
-            description: 'Quarterly strategy workshop (1 day)',
-            date: toISO(daysAgo(45)),
-            validUntil: toISO(daysAgo(15)),
-            status: 'declined',
-            sentAt: toISO(daysAgo(44)),
-            followUpDate: toISO(daysAgo(37)),
-            followUpCount: 2,
-            lastFollowUp: toISO(daysAgo(30)),
-            items: [
-              { id: 'e4_i1', description: 'Stakeholder Interviews (3 sessions)', quantity: 3, rate: 350 },
-              { id: 'e4_i2', description: 'Workshop Preparation & Materials', quantity: 1, rate: 800 },
-              { id: 'e4_i3', description: 'Full-Day On-Site Facilitation', quantity: 8, rate: 450 },
-              { id: 'e4_i4', description: 'Executive Summary Report', quantity: 1, rate: 1200 },
-              { id: 'e4_i5', description: 'Strategic Roadmap Document', quantity: 1, rate: 600 },
-              { id: 'e4_i6', description: '60-Day Follow-Up Session', quantity: 1, rate: 450 },
-            ],
-            subtotal: 7700,
-            discount: 700,
-            taxRate: 0,
-            shipping: 0,
-            amount: 7000,
-            notes: `Rich - per our conversation, client decided to reallocate Q1 budget to sales initiatives. 
-
-They mentioned interest in revisiting for Q2 planning. I'll follow up in March.
-
-Keeping this estimate on file for reference.`,
-            terms: `BOOKING & PAYMENT
-• 40% deposit to confirm date ($2,800)
-• 60% balance due 7 days before workshop ($4,200)
-• Accepted: Wire, ACH, or check
-
-CANCELLATION
-• 14+ days notice: Full refund minus $500 prep fee
-• 7-13 days notice: 50% refund
-• <7 days notice: No refund (reschedule available)
-
-GUARANTEE
-If you're not satisfied with the workshop, I'll provide an additional half-day session at no charge.`,
-          },
-          {
-            id: 'est_demo_5',
-            number: 'EST-2501-0005',
-            clientId: 'cli_demo_5',
-            client: 'Maria Chen',
-            clientCompany: 'Chen Tech Solutions',
-            clientEmail: 'maria@chentech.io',
-            clientPhone: '(415) 555-0321',
-            clientAddress: '500 Tech Blvd\nSan Francisco, CA 94107',
-            projectTitle: 'Custom E-Commerce Platform Development',
-            scopeOfWork: `PHASE 1: DISCOVERY & PLANNING (Week 1-2)
-• Kickoff meeting and requirements gathering
-• User journey mapping and conversion funnel design
-• Technical architecture planning
-• Shopify Plus store structure and navigation
-• Integration requirements documentation
-• Project timeline and milestone definition
-
-PHASE 2: UI/UX DESIGN (Week 3-5)
-• Mobile-first wireframes (Home, PLP, PDP, Cart, Checkout)
-• High-fidelity mockups in Figma (Desktop + Mobile)
-• Interactive prototype for key user flows
-• 2 rounds of design revisions
-• Design system documentation
-• Client approval checkpoint
-
-PHASE 3: DEVELOPMENT (Week 6-10)
-Shopify Plus Implementation:
-• Custom theme development (Dawn-based)
-• Responsive implementation of all approved designs
-• Product catalog setup (up to 100 SKUs)
-• Collection and filtering system
-• Search functionality with autocomplete
-
-Integrations:
-• Payment gateway (Stripe + PayPal)
-• Shipping calculator (ShipStation or similar)
-• Email marketing (Klaviyo)
-• Analytics (GA4 + Meta Pixel)
-• Inventory sync preparation
-
-PHASE 4: TESTING & QA (Week 11)
-• Cross-browser testing (Chrome, Safari, Firefox, Edge)
-• Mobile device testing (iOS + Android)
-• Checkout flow testing with test transactions
-• Performance optimization (target: 90+ Lighthouse)
-• Security review and SSL verification
-• Bug fixes and refinements
-
-PHASE 5: LAUNCH & TRAINING (Week 12)
-• Staging to production migration
-• DNS configuration and go-live
-• Admin training session (2 hours, recorded)
-• Documentation for day-to-day operations
-• 30-day post-launch support period`,
-            timeline: '10-12 weeks from project kickoff',
-            exclusions: `• Product photography or image editing
-• Product descriptions or copywriting
-• Inventory data entry (beyond 100 SKUs)
-• Custom app development
-• ERP or fulfillment system integration
-• Ongoing maintenance after 30-day support
-• Email template design (beyond Klaviyo defaults)
-• Paid advertising setup or management
-• Content migration from existing platform
-• Legal pages content (Privacy Policy, Terms)`,
-            acceptanceTerms: 'To proceed, sign the attached contract and pay the 30% deposit. Project kickoff scheduled within 1 week of deposit.',
-            category: 'Development',
-            description: 'E-commerce website (Shopify Plus)',
-            date: toISO(daysAgo(2)),
-            validUntil: toISO(daysFromNow(12)),
-            status: 'sent',
-            sentAt: toISO(daysAgo(1)),
-            followUpDate: toISO(daysFromNow(6)),
-            followUpCount: 0,
-            items: [
-              { id: 'e5_i1', description: 'Discovery & Project Planning', quantity: 1, rate: 2000 },
-              { id: 'e5_i2', description: 'UI/UX Design (Mobile + Desktop)', quantity: 1, rate: 4500 },
-              { id: 'e5_i3', description: 'Shopify Plus Theme Development', quantity: 1, rate: 6500 },
-              { id: 'e5_i4', description: 'Payment & Shipping Integration', quantity: 1, rate: 1500 },
-              { id: 'e5_i5', description: 'Analytics & Marketing Integration', quantity: 1, rate: 1000 },
-              { id: 'e5_i6', description: 'QA Testing & Performance Optimization', quantity: 1, rate: 1500 },
-              { id: 'e5_i7', description: 'Launch, Training & Documentation', quantity: 1, rate: 1200 },
-              { id: 'e5_i8', description: '30-Day Post-Launch Support', quantity: 1, rate: 800 },
-            ],
-            subtotal: 19000,
-            discount: 1500,
-            taxRate: 8.625,
-            shipping: 0,
-            amount: Math.round((17500 + 17500 * 0.08625) * 100) / 100,
-            notes: `Maria - thank you for the detailed conversation last week! I'm confident we can build something great for Chen Tech Solutions.
-
-Jimmy Wilson (who referred you) has been a client for 2 years - happy to connect you if you'd like a reference.
-
-The $1,500 discount reflects our referral appreciation and your commitment to the recommended timeline.
-
-Looking forward to kicking this off!`,
-            terms: `PAYMENT SCHEDULE
-• 30% deposit to begin ($5,250)
-• 40% at design approval ($7,000)
-• 30% before launch ($5,250)
-
-TIMELINE & DELAYS
-• Timeline assumes timely feedback (48-72 hrs)
-• Scope changes may affect timeline and cost
-• Rush delivery available (+20%)
-
-CHANGE REQUESTS
-• Minor adjustments included in revision rounds
-• Significant changes quoted separately
-• All changes require written approval
-
-POST-LAUNCH
-• 30-day support covers bugs only
-• Ongoing maintenance: $150/month or hourly
-• Priority support: $250/month
-
-OWNERSHIP
-• You own all custom code upon final payment
-• Third-party licenses (Shopify, apps) are your responsibility`,
-          },
-        ];
-
-        setTransactions([...(demo.transactions || [])] as Transaction[]);
-        setInvoices([...(demo.invoices || [])] as Invoice[]);
-        setClients(demoClients);
-        setEstimates(demoEstimates);
-        setSettings({
-          businessName: 'My Business',
-          ownerName: 'Owner',
+          businessName: "My Business",
+          ownerName: "Owner",
           payPrefs: DEFAULT_PAY_PREFS,
-          taxRate: 15,
+          taxRate: 22,
           stateTaxRate: 0,
-          taxEstimationMethod: 'preset',
+          taxEstimationMethod: defaultMethod,
           filingStatus: 'single',
           currencySymbol: '$',
           showLogoOnInvoice: true,
           logoAlignment: 'left',
           brandColor: '#2563eb',
-          ...(demo.settings || {}),
+          ...parsedSettings,
         });
-        setTaxPayments([...(demo.taxPayments || [])] as TaxPayment[]);
-        setCustomCategories({
-          income: demo.customCategories?.income || [],
-          expense: demo.customCategories?.expense || [],
-          billing: demo.customCategories?.billing || [],
-        });
-        setReceipts([...(demo.receipts || [])] as ReceiptType[]);
-    }
-    setDataLoaded(true);
+      };
+
+      if (saved) {
+        try {
+          const parsed = JSON.parse(saved);
+          setTransactions(parsed.transactions || []);
+          setInvoices(parsed.invoices || []);
+          setEstimates(parsed.estimates || []);
+          setClients(parsed.clients || []);
+          applyDefaults(parsed.settings);
+
+          setCustomCategories({
+            income: parsed.customCategories?.income || [],
+            expense: parsed.customCategories?.expense || [],
+            billing: parsed.customCategories?.billing || [],
+          });
+
+          setTaxPayments(parsed.taxPayments || []);
+
+          const loadedReceipts: any[] = Array.isArray(parsed.receipts) ? parsed.receipts : [];
+          const migrated: ReceiptType[] = [];
+          let migratedAny = false;
+
+          for (const r of loadedReceipts) {
+            if (!r?.id) continue;
+
+            if (r.imageData) {
+              migratedAny = true;
+              const { blob, mimeType } = await dataUrlToBlob(r.imageData);
+              await putReceiptBlob(r.id, blob, mimeType);
+              migrated.push({
+                id: r.id,
+                date: r.date || new Date().toISOString().split('T')[0],
+                imageKey: r.id,
+                mimeType,
+                note: r.note,
+              } as ReceiptType);
+            } else if (r.imageKey) {
+              migrated.push(r as ReceiptType);
+            }
+          }
+
+          if (!cancelled) setReceipts(migrated);
+
+          if (migratedAny) {
+            try {
+              const receiptsMeta = migrated.map(r => ({ id: r.id, date: r.date, imageKey: r.imageKey, mimeType: r.mimeType, note: r.note }));
+              localStorage.setItem(DB_KEY, JSON.stringify({ ...parsed, receipts: receiptsMeta }));
+              showToast("Upgraded receipts storage for reliability.", "success");
+            } catch (e) {
+              console.error(e);
+            }
+          }
+        } catch (e) {
+          console.error("Error loading data", e);
+          showToast("Failed to load saved data.", "error");
+          applyDefaults(null);
+        }
+      } else {
+        // First run: start empty (no auto-demo seeding)
+        setTransactions([]);
+        setInvoices([]);
+        setEstimates([]);
+        setClients([]);
+        setTaxPayments([]);
+        setCustomCategories({ income: [], expense: [], billing: [] });
+        setReceipts([]);
+        applyDefaults(null);
+      }
+
+      if (!cancelled) setDataLoaded(true);
+    };
+
+    load();
+
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   useEffect(() => {
     if (dataLoaded) {
-      localStorage.setItem(DB_KEY, JSON.stringify({ transactions, invoices, estimates, clients, settings, taxPayments, customCategories, receipts }));
+      try {
+        const receiptsMeta = receipts.map(r => ({ id: r.id, date: r.date, imageKey: r.imageKey, mimeType: r.mimeType, note: r.note }));
+        localStorage.setItem(DB_KEY, JSON.stringify({ transactions, invoices, estimates, clients, settings, taxPayments, customCategories, receipts: receiptsMeta }));
+      } catch (e) {
+        console.error("Save failed (storage quota?)", e);
+        showToast("Warning: Could not save data (storage limit). Export a backup now.", "warning");
+      }
     }
   }, [transactions, invoices, estimates, clients, settings, taxPayments, customCategories, receipts, dataLoaded]);
 
@@ -4211,8 +3794,9 @@ TIMELINE: Assumes 48-72hr feedback turnaround.`,
   const handleScanReceipt = (event: React.ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0];
     if (file) {
-        compressReceiptImage(file).then(base64 => {
-            setScanPreview(base64);
+        compressReceiptImage(file).then(({ dataUrl, blob }) => {
+            setScanPreview(dataUrl);
+            setScanPreviewBlob(blob);
         }).catch(err => {
             console.error("Compression error:", err);
             showToast("Failed to process image", "error");
@@ -4222,24 +3806,51 @@ TIMELINE: Assumes 48-72hr feedback turnaround.`,
     }
   };
 
-  const saveReceipt = () => {
-      if (scanPreview) {
-          const newReceipt: ReceiptType = {
-              id: generateId('receipt'),
-              date: new Date().toISOString().split('T')[0],
-              imageData: scanPreview
-          };
-          setReceipts(prev => [newReceipt, ...prev]);
-          
-          downloadReceiptToDevice(scanPreview);
+  const saveReceipt = async () => {
+      if (scanPreview && scanPreviewBlob) {
+          const id = generateId('receipt');
+          const date = new Date().toISOString().split('T')[0];
+          try {
+              await putReceiptBlob(id, scanPreviewBlob, scanPreviewBlob.type || 'image/jpeg');
 
-          setScanPreview(null);
-          showToast("Receipt saved to Downloads", "success");
+              const newReceipt: ReceiptType = {
+                  id,
+                  date,
+                  imageKey: id,
+                  mimeType: scanPreviewBlob.type || 'image/jpeg',
+              };
+
+              setReceipts(prev => [newReceipt, ...prev]);
+
+              // Create a preview URL immediately for a smooth UI
+              const url = URL.createObjectURL(scanPreviewBlob);
+              setReceiptPreviewUrls(prev => ({ ...prev, [id]: url }));
+
+              setScanPreview(null);
+              setScanPreviewBlob(null);
+              showToast("Receipt saved", "success");
+          } catch (e) {
+              console.error(e);
+              showToast("Failed to save receipt (storage error).", "error");
+          }
       }
   };
 
-  const deleteReceipt = (id: string) => {
+  const deleteReceipt = async (id: string) => {
       if (confirm("Delete this receipt?")) {
+          try {
+              await deleteReceiptBlob(id);
+          } catch (e) {
+              console.error(e);
+          }
+
+          setReceiptPreviewUrls(prev => {
+              const copy = { ...prev };
+              if (copy[id]) URL.revokeObjectURL(copy[id]);
+              delete copy[id];
+              return copy;
+          });
+
           setReceipts(prev => prev.filter(r => r.id !== id));
           setViewingReceipt(null);
           showToast("Receipt deleted", "info");
@@ -4247,36 +3858,55 @@ TIMELINE: Assumes 48-72hr feedback turnaround.`,
   };
 
   // --- Backup Functions ---
-  const handleExportBackup = () => {
-    const backup = {
+  const handleExportBackup = async () => {
+    try {
+      // Include receipt images from IndexedDB as DataURLs so the backup is self-contained.
+      const receiptsForBackup: any[] = [];
+      for (const r of receipts) {
+        const rec = await getReceiptBlob(r.imageKey || r.id);
+        const imageData = rec?.blob ? await blobToDataUrl(rec.blob) : null;
+        receiptsForBackup.push({
+          id: r.id,
+          date: r.date,
+          note: r.note,
+          imageData: imageData || undefined,
+        });
+      }
+
+      const backup = {
         metadata: {
-            appName: "Moniezi Pro v7",
-            version: "7.0.0",
-            timestamp: new Date().toISOString(),
+          appName: "MONIEZI",
+          version: "0.1.0-core",
+          schemaVersion: 1,
+          timestamp: new Date().toISOString(),
         },
         data: {
-            transactions,
-            invoices,
-            estimates,
-            clients,
-            settings,
-            taxPayments,
-            customCategories,
-            receipts
-        }
-    };
-    
-    const dataStr = JSON.stringify(backup, null, 2);
-    const blob = new Blob([dataStr], { type: "application/json" });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = `moniezi_v7_backup_${new Date().toISOString().split('T')[0]}.json`;
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
-    URL.revokeObjectURL(url);
-    showToast("Backup file downloaded", "success");
+          transactions,
+          invoices,
+          estimates,
+          clients,
+          settings,
+          taxPayments,
+          customCategories,
+          receipts: receiptsForBackup,
+        },
+      };
+
+      const dataStr = JSON.stringify(backup, null, 2);
+      const blob = new Blob([dataStr], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = `moniezi_backup_${new Date().toISOString().split('T')[0]}.json`;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      URL.revokeObjectURL(url);
+      showToast("Backup file downloaded", "success");
+    } catch (e) {
+      console.error(e);
+      showToast("Backup export failed.", "error");
+    }
   };
 
   const handleImportBackup = (event: React.ChangeEvent<HTMLInputElement>) => {
@@ -4306,48 +3936,68 @@ TIMELINE: Assumes 48-72hr feedback turnaround.`,
     reader.readAsText(file);
   };
 
-  const performRestore = () => {
+  const performRestore = async () => {
     if (!pendingBackupData) return;
-    
+
     try {
-        const newData = pendingBackupData;
-        
-        // 1. Prepare safe data objects with defaults to prevent crashes
-        const tx = Array.isArray(newData.transactions) ? newData.transactions : [];
-        const inv = Array.isArray(newData.invoices) ? newData.invoices : [];
-        const est = Array.isArray(newData.estimates) ? newData.estimates : [];
-        const cls = Array.isArray(newData.clients) ? newData.clients : [];
-        const tax = Array.isArray(newData.taxPayments) ? newData.taxPayments : [];
-        const rec = Array.isArray(newData.receipts) ? newData.receipts : [];
-        const set = { ...settings, ...(newData.settings || {}) };
-        
-        const cats = {
-            income: Array.isArray(newData.customCategories?.income) ? newData.customCategories.income : [],
-            expense: Array.isArray(newData.customCategories?.expense) ? newData.customCategories.expense : [],
-            billing: Array.isArray(newData.customCategories?.billing) ? newData.customCategories.billing : []
-        };
+      const newData = pendingBackupData;
 
-        // 2. Update State directly (triggers useEffect to save to LS)
-        setTransactions(tx);
-        setInvoices(inv);
-        setEstimates(est);
-        setClients(cls);
-        setTaxPayments(tax);
-        setReceipts(rec);
-        setSettings(set);
-        setCustomCategories(cats);
+      // 1. Prepare safe data objects with defaults to prevent crashes
+      const tx = Array.isArray(newData.transactions) ? newData.transactions : [];
+      const inv = Array.isArray(newData.invoices) ? newData.invoices : [];
+      const est = Array.isArray(newData.estimates) ? newData.estimates : [];
+      const cls = Array.isArray(newData.clients) ? newData.clients : [];
+      const tax = Array.isArray(newData.taxPayments) ? newData.taxPayments : [];
+      const rec = Array.isArray(newData.receipts) ? newData.receipts : [];
+      const set = { ...settings, ...(newData.settings || {}) };
 
-        // 3. UI Feedback & Cleanup
-        setShowRestoreModal(false);
-        setPendingBackupData(null);
-        showToast("Backup restored successfully!", "success");
-        
-        // 4. Navigate to Dashboard to show data immediately
-        setCurrentPage(Page.Dashboard);
-        
+      const cats = {
+        income: Array.isArray(newData.customCategories?.income) ? newData.customCategories.income : [],
+        expense: Array.isArray(newData.customCategories?.expense) ? newData.customCategories.expense : [],
+        billing: Array.isArray(newData.customCategories?.billing) ? newData.customCategories.billing : [],
+      };
+
+      // 2. Restore receipts into IndexedDB (backup carries imageData DataURLs)
+      const restoredReceipts: ReceiptType[] = [];
+      for (const r of rec) {
+        if (!r?.id) continue;
+
+        if (r.imageData) {
+          const { blob, mimeType } = await dataUrlToBlob(r.imageData);
+          await putReceiptBlob(r.id, blob, mimeType);
+          restoredReceipts.push({
+            id: r.id,
+            date: r.date || new Date().toISOString().split('T')[0],
+            imageKey: r.id,
+            mimeType,
+            note: r.note,
+          } as ReceiptType);
+        } else if (r.imageKey) {
+          // Metadata-only receipt (image may be missing)
+          restoredReceipts.push(r as ReceiptType);
+        }
+      }
+
+      // 3. Update State directly (triggers useEffect to save to LS)
+      setTransactions(tx);
+      setInvoices(inv);
+      setEstimates(est);
+      setClients(cls);
+      setTaxPayments(tax);
+      setReceipts(restoredReceipts);
+      setSettings(set);
+      setCustomCategories(cats);
+
+      // 4. UI Feedback & Cleanup
+      setShowRestoreModal(false);
+      setPendingBackupData(null);
+      showToast("Backup restored successfully!", "success");
+
+      // 5. Navigate to Dashboard to show data immediately
+      setCurrentPage(Page.Dashboard);
     } catch (e) {
-        console.error("Restore error", e);
-        showToast("Failed to restore: Invalid data", "error");
+      console.error("Restore error", e);
+      showToast("Failed to restore: Invalid data", "error");
     }
   };
 
@@ -4409,8 +4059,7 @@ TIMELINE: Assumes 48-72hr feedback turnaround.`,
       <div className="min-h-screen flex items-center justify-center bg-slate-950">
         <div className="text-center">
           <div 
-            onClick={handleDevTap}
-            className="w-20 h-20 mx-auto mb-6 rounded-2xl bg-gradient-to-br from-blue-500 to-indigo-600 flex items-center justify-center shadow-lg shadow-blue-500/30 transform-gpu cursor-pointer select-none"
+                        className="w-20 h-20 mx-auto mb-6 rounded-2xl bg-gradient-to-br from-blue-500 to-indigo-600 flex items-center justify-center shadow-lg shadow-blue-500/30 transform-gpu cursor-pointer select-none"
           >
             <svg 
               xmlns="http://www.w3.org/2000/svg" 
@@ -4452,8 +4101,7 @@ TIMELINE: Assumes 48-72hr feedback turnaround.`,
           {/* Logo and Welcome */}
           <div className="text-center mb-8">
             <div 
-              onClick={handleDevTap}
-              className="w-24 h-24 mx-auto mb-6 rounded-2xl bg-gradient-to-br from-blue-500 to-indigo-600 flex items-center justify-center shadow-2xl shadow-blue-500/30 transform-gpu hover:scale-105 transition-transform cursor-pointer select-none"
+                            className="w-24 h-24 mx-auto mb-6 rounded-2xl bg-gradient-to-br from-blue-500 to-indigo-600 flex items-center justify-center shadow-2xl shadow-blue-500/30 transform-gpu hover:scale-105 transition-transform cursor-pointer select-none"
             >
               <svg 
                 xmlns="http://www.w3.org/2000/svg" 
@@ -4638,12 +4286,12 @@ html:not(.dark) .divide-slate-200 > :not([hidden]) ~ :not([hidden]) { border-col
                         </div>
                     </div>
                     <div className="flex gap-2">
-                        <button onClick={() => { downloadReceiptToDevice(viewingReceipt.imageData); showToast("Downloaded to device", "success"); }} className="p-2 bg-white/10 hover:bg-white/20 rounded-full transition-colors"><Download size={24} /></button>
+                        <button onClick={() => { handleDownloadReceipt(viewingReceipt.id); }} className="p-2 bg-white/10 hover:bg-white/20 rounded-full transition-colors"><Download size={24} /></button>
                         <button onClick={() => setViewingReceipt(null)} className="p-2 bg-white/10 hover:bg-white/20 rounded-full transition-colors"><X size={24} /></button>
                     </div>
                 </div>
                 <div className="flex-1 bg-black rounded-xl overflow-hidden relative border border-white/10 shadow-2xl mb-4 flex items-center justify-center">
-                    <img src={viewingReceipt.imageData} alt="Receipt" className="max-w-full max-h-full object-contain" />
+                    <img src={receiptPreviewUrls[viewingReceipt.id] || ''} alt="Receipt" className="max-w-full max-h-full object-contain" />
                 </div>
                 <button onClick={() => deleteReceipt(viewingReceipt.id)} className="w-full py-4 bg-red-600/90 hover:bg-red-600 text-white font-bold rounded-xl shadow-lg flex items-center justify-center gap-2 transition-all active:scale-95">
                     <Trash2 size={20} /> Delete Receipt
@@ -5361,7 +5009,7 @@ html:not(.dark) .divide-slate-200 > :not([hidden]) ~ :not([hidden]) { border-col
                 
                 {receipts.map(r => (
                    <div key={r.id} onClick={() => setViewingReceipt(r)} className="flex-shrink-0 w-24 h-24 bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 overflow-hidden relative cursor-pointer shadow-sm group active:scale-95 transition-transform snap-start">
-                      <img src={r.imageData} className="w-full h-full object-cover" />
+                      <img src={receiptPreviewUrls[r.id] || ''} className="w-full h-full object-cover" />
                       <div className="absolute inset-0 bg-black/20 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center">
                           <Eye className="text-white drop-shadow-md" size={20} />
                       </div>

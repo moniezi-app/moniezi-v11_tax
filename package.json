@@ -1,7 +1,7 @@
 {
-  "name": "moniezi-v10",
+  "name": "moniezi-core",
   "private": true,
-  "version": "10.0.0",
+  "version": "0.1.0",
   "type": "module",
   "scripts": {
     "dev": "vite",

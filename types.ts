@@ -182,10 +182,10 @@ export interface TaxPayment {
 export interface Receipt {
   id: string;
   date: string;
-  imageData: string; // Base64 Data URL (compressed)
+  imageKey: string; // Key in IndexedDB
+  mimeType?: string;
   note?: string;
 }
-
 export interface Notification {
   id: string;
   message: string;

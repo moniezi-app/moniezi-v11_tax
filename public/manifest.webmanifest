@@ -1,7 +1,7 @@
 {
-  "name": "Moniezi Pro",
-  "short_name": "Moniezi",
-  "description": "Moniezi Pro — simple, private finance tracker app",
+  "name": "MONIEZI",
+  "short_name": "MONIEZI",
+  "description": "MONIEZI \u2014 simple, private finance tracker app",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",
