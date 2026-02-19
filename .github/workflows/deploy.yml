@@ -32,6 +32,10 @@ jobs:
 
       - name: Build
         run: npm run build
+        env:
+          VITE_ALLOW_TEST_LICENSE: ${{ vars.VITE_ALLOW_TEST_LICENSE }}
+          VITE_TEST_LICENSE_KEY: ${{ vars.VITE_TEST_LICENSE_KEY }}
+
 
       - name: Configure Pages
         uses: actions/configure-pages@v5
