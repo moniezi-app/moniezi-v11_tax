@@ -985,9 +985,6 @@ export default function App() {
   const LICENSE_GRACE_DAYS = 30;
   const ALLOW_TEST_LICENSE = ((import.meta as any).env?.VITE_ALLOW_TEST_LICENSE || "") === "1";
   const TEST_LICENSE_KEY = (import.meta as any).env?.VITE_TEST_LICENSE_KEY || "TEST-KEY";
-  const IS_GITHUB_PAGES = typeof window !== "undefined" && window.location.hostname.endsWith("github.io");
-  // Allow TEST-KEY on GitHub Pages when no license server is configured (testing/demo only).
-  const ALLOW_GITHUB_PAGES_TEST_KEY = IS_GITHUB_PAGES && !LICENSE_API_BASE;
 
   // Validate license with server (with offline grace window)
   const validateLicenseWithServer = async (key: string): Promise<boolean> => {
@@ -1002,7 +999,7 @@ export default function App() {
 
 
     // Optional staging/testing license (disabled by default)
-    if ((ALLOW_TEST_LICENSE || ALLOW_GITHUB_PAGES_TEST_KEY) && key === TEST_LICENSE_KEY) {
+    if (ALLOW_TEST_LICENSE && key === TEST_LICENSE_KEY) {
       const validUntil = new Date(Date.now() + LICENSE_GRACE_DAYS * 24 * 60 * 60 * 1000).toISOString();
       const updated = {
         ...(stored || {}),
@@ -1063,8 +1060,7 @@ export default function App() {
 
     if (!LICENSE_API_BASE) {
       // Allow testing without a server only when explicitly enabled at build time.
-      // Also allow TEST-KEY on GitHub Pages when no license server is configured (demo/testing).
-      if ((ALLOW_TEST_LICENSE || ALLOW_GITHUB_PAGES_TEST_KEY) && licenseKey.trim() === TEST_LICENSE_KEY) {
+      if (ALLOW_TEST_LICENSE && licenseKey.trim() === TEST_LICENSE_KEY) {
         const validUntil = new Date(Date.now() + LICENSE_GRACE_DAYS * 24 * 60 * 60 * 1000).toISOString();
         const licenseData = {
           key: licenseKey.trim(),
@@ -1083,7 +1079,7 @@ export default function App() {
         return;
       }
 
-      setLicenseError('Licensing server is not configured (VITE_LICENSE_API_BASE). For GitHub Pages testing, enter TEST-KEY (supported on github.io builds), or configure VITE_LICENSE_API_BASE for production.');
+      setLicenseError('Licensing server is not configured (VITE_LICENSE_API_BASE).');
       return;
     }
 
@@ -2584,7 +2580,56 @@ TIMELINE: Assumes 48-72hr feedback turnaround.`,
 
     // Keep original demo data, but add our V7 demo entities
     setTransactions([...demo.transactions] as Transaction[]);
-    setInvoices([...demo.invoices] as Invoice[]);
+
+    // Fix demo invoices so line-item rates look realistic (avoid single huge rate == total).
+    const demoInvoicesFixed = (demo.invoices || []).map((inv: any) => {
+      const baseTotalRaw = (inv.subtotal ?? inv.amount ?? inv.total ?? 0);
+      const baseTotal = Number(baseTotalRaw);
+      const items = Array.isArray(inv.items) ? inv.items : [];
+      const hasSingleItem = items.length === 1;
+      const single = hasSingleItem ? items[0] : null;
+      const singleRate = single ? Number(single.rate || 0) : 0;
+      const looksUnrealistic = hasSingleItem && (singleRate >= 1000 || Math.abs(singleRate - baseTotal) < 0.01);
+
+      if (!Number.isFinite(baseTotal) || baseTotal <= 0 || !looksUnrealistic) return inv;
+
+      // Build a more realistic mix of service hours + admin + misc.
+      const serviceRate = 175;
+      const adminRate = 125;
+
+      let serviceHours = Math.max(2, Math.round((baseTotal * 0.65) / serviceRate));
+      let adminHours = Math.max(1, Math.round((baseTotal * 0.20) / adminRate));
+      let used = serviceHours * serviceRate + adminHours * adminRate;
+
+      let remaining = Math.max(0, +(baseTotal - used).toFixed(2));
+
+      // If rounding made remaining negative/too small, adjust service hours down.
+      while (remaining < 0 && serviceHours > 2) {
+        serviceHours -= 1;
+        used = serviceHours * serviceRate + adminHours * adminRate;
+        remaining = +(baseTotal - used).toFixed(2);
+      }
+
+      // Spread remaining across multiple units so rate ≠ amount.
+      const miscQty = remaining > 0 ? (remaining >= 500 ? 5 : remaining >= 200 ? 3 : 2) : 0;
+      const miscRate = miscQty > 0 ? +(remaining / miscQty).toFixed(2) : 0;
+
+      const newItems = [
+        { id: `${inv.id}_svc`, description: 'Professional services rendered (hours)', quantity: serviceHours, rate: serviceRate },
+        { id: `${inv.id}_adm`, description: 'Admin / coordination (hours)', quantity: adminHours, rate: adminRate },
+        ...(miscQty > 0 ? [{ id: `${inv.id}_misc`, description: 'Materials / misc', quantity: miscQty, rate: miscRate }] : []),
+      ];
+
+      return {
+        ...inv,
+        items: newItems,
+        subtotal: baseTotal,
+        amount: inv.amount ?? baseTotal,
+      };
+    });
+
+    setInvoices(demoInvoicesFixed as Invoice[]);
+
     setClients(demoClients);
     setEstimates(demoEstimates);
     setSettings({ ...demo.settings });
@@ -4377,24 +4422,55 @@ html:not(.dark) .divide-slate-200 > :not([hidden]) ~ :not([hidden]) { border-col
                         )}
                     </div>
                     <div className="mb-8 z-10 relative">
-                        <div className="grid grid-cols-12 gap-4 border-b-2 pb-3 mb-4" style={{ borderColor: settings.brandColor || '#0f172a' }}>
+                        {/* Desktop table header */}
+                        <div className="hidden sm:grid grid-cols-12 gap-4 border-b-2 pb-3 mb-4" style={{ borderColor: settings.brandColor || '#0f172a' }}>
                             <div className="col-span-6 text-xs font-bold text-gray-900 uppercase tracking-wider">Description</div>
                             <div className="col-span-2 text-right text-xs font-bold text-gray-900 uppercase tracking-wider">Qty</div>
                             <div className="col-span-2 text-right text-xs font-bold text-gray-900 uppercase tracking-wider">Rate</div>
                             <div className="col-span-2 text-right text-xs font-bold text-gray-900 uppercase tracking-wider">Amount</div>
                         </div>
+
                         <div className="space-y-4">
-                            {(selectedInvoiceForDoc.items || []).map((item, idx) => (
-                                <div key={item.id || idx} className="border-b border-gray-200 pb-3 grid grid-cols-12 gap-4 items-start">
-                                    <div className="col-span-6"><span className="font-bold text-gray-800 text-sm block">{item.description}</span></div>
-                                    <div className="col-span-2 text-right text-sm font-semibold text-gray-700">{item.quantity}</div>
-                                    <div className="col-span-2 text-right text-sm font-semibold text-gray-700">{formatCurrency.format(item.rate)}</div>
-                                    <div className="col-span-2 text-right text-sm font-bold text-gray-900">{formatCurrency.format(item.quantity * item.rate)}</div>
-                                </div>
-                            ))}
+                            {(selectedInvoiceForDoc.items || []).map((item, idx) => {
+                                const qty = Number(item.quantity || 0);
+                                const rate = Number(item.rate || 0);
+                                const amount = qty * rate;
+                                return (
+                                  <div key={item.id || idx} className="border-b border-gray-200 pb-3">
+                                      {/* Desktop row */}
+                                      <div className="hidden sm:grid grid-cols-12 gap-4 items-start">
+                                          <div className="col-span-6 min-w-0">
+                                              <span className="font-bold text-gray-800 text-sm block break-words">{item.description}</span>
+                                          </div>
+                                          <div className="col-span-2 text-right text-sm font-semibold text-gray-700 tabular-nums whitespace-nowrap">{qty}</div>
+                                          <div className="col-span-2 text-right text-sm font-semibold text-gray-700 tabular-nums whitespace-nowrap">{formatCurrency.format(rate)}</div>
+                                          <div className="col-span-2 text-right text-sm font-bold text-gray-900 tabular-nums whitespace-nowrap">{formatCurrency.format(amount)}</div>
+                                      </div>
+
+                                      {/* Mobile stacked row (prevents overlap on portrait screens) */}
+                                      <div className="sm:hidden">
+                                          <div className="font-bold text-gray-800 text-sm break-words">{item.description}</div>
+                                          <div className="mt-2 space-y-1">
+                                              <div className="flex justify-between text-xs">
+                                                  <span className="font-bold text-gray-500 uppercase tracking-wider">Qty</span>
+                                                  <span className="font-semibold text-gray-800 tabular-nums whitespace-nowrap">{qty}</span>
+                                              </div>
+                                              <div className="flex justify-between text-xs">
+                                                  <span className="font-bold text-gray-500 uppercase tracking-wider">Rate</span>
+                                                  <span className="font-semibold text-gray-800 tabular-nums whitespace-nowrap">{formatCurrency.format(rate)}</span>
+                                              </div>
+                                              <div className="flex justify-between text-xs">
+                                                  <span className="font-bold text-gray-500 uppercase tracking-wider">Amount</span>
+                                                  <span className="font-bold text-gray-900 tabular-nums whitespace-nowrap">{formatCurrency.format(amount)}</span>
+                                              </div>
+                                          </div>
+                                      </div>
+                                  </div>
+                                );
+                            })}
                         </div>
                     </div>
-                    <div className="flex justify-end mt-4 mb-12 z-10 relative">
+<div className="flex justify-end mt-4 mb-12 z-10 relative">
                         <div className="w-full sm:w-5/12 space-y-3">
                             <div className="flex justify-between text-sm"><span className="font-bold text-gray-700">Subtotal</span><span className="font-bold text-gray-900">{formatCurrency.format(selectedInvoiceForDoc.subtotal || selectedInvoiceForDoc.amount)}</span></div>
                             {selectedInvoiceForDoc.discount ? (<div className="flex justify-between text-sm text-emerald-600"><span className="font-bold">Discount</span><span className="font-bold">-{formatCurrency.format(selectedInvoiceForDoc.discount)}</span></div>) : null}
@@ -4522,26 +4598,55 @@ html:not(.dark) .divide-slate-200 > :not([hidden]) ~ :not([hidden]) { border-col
 
                     {/* Line Items Table */}
                     <div className="mb-8 z-10 relative">
-                        <div className="grid grid-cols-12 gap-4 border-b-2 pb-3 mb-4" style={{ borderColor: settings.brandColor || '#0f172a' }}>
+                        {/* Desktop table header */}
+                        <div className="hidden sm:grid grid-cols-12 gap-4 border-b-2 pb-3 mb-4" style={{ borderColor: settings.brandColor || '#0f172a' }}>
                             <div className="col-span-6 text-xs font-bold text-gray-900 uppercase tracking-wider">Description</div>
                             <div className="col-span-2 text-right text-xs font-bold text-gray-900 uppercase tracking-wider">Qty</div>
                             <div className="col-span-2 text-right text-xs font-bold text-gray-900 uppercase tracking-wider">Rate</div>
                             <div className="col-span-2 text-right text-xs font-bold text-gray-900 uppercase tracking-wider">Amount</div>
                         </div>
+
                         <div className="space-y-4">
-                            {(selectedEstimateForDoc.items || []).map((item, idx) => (
-                                <div key={item.id || idx} className="border-b border-gray-200 pb-3 grid grid-cols-12 gap-4 items-start">
-                                    <div className="col-span-6"><span className="font-bold text-gray-800 text-sm block">{item.description}</span></div>
-                                    <div className="col-span-2 text-right text-sm font-semibold text-gray-700">{item.quantity}</div>
-                                    <div className="col-span-2 text-right text-sm font-semibold text-gray-700">{formatCurrency.format(item.rate)}</div>
-                                    <div className="col-span-2 text-right text-sm font-bold text-gray-900">{formatCurrency.format(item.quantity * item.rate)}</div>
-                                </div>
-                            ))}
+                            {(selectedEstimateForDoc.items || []).map((item, idx) => {
+                                const qty = Number(item.quantity || 0);
+                                const rate = Number(item.rate || 0);
+                                const amount = qty * rate;
+                                return (
+                                  <div key={item.id || idx} className="border-b border-gray-200 pb-3">
+                                      {/* Desktop row */}
+                                      <div className="hidden sm:grid grid-cols-12 gap-4 items-start">
+                                          <div className="col-span-6 min-w-0">
+                                              <span className="font-bold text-gray-800 text-sm block break-words">{item.description}</span>
+                                          </div>
+                                          <div className="col-span-2 text-right text-sm font-semibold text-gray-700 tabular-nums whitespace-nowrap">{qty}</div>
+                                          <div className="col-span-2 text-right text-sm font-semibold text-gray-700 tabular-nums whitespace-nowrap">{formatCurrency.format(rate)}</div>
+                                          <div className="col-span-2 text-right text-sm font-bold text-gray-900 tabular-nums whitespace-nowrap">{formatCurrency.format(amount)}</div>
+                                      </div>
+
+                                      {/* Mobile stacked row */}
+                                      <div className="sm:hidden">
+                                          <div className="font-bold text-gray-800 text-sm break-words">{item.description}</div>
+                                          <div className="mt-2 space-y-1">
+                                              <div className="flex justify-between text-xs">
+                                                  <span className="font-bold text-gray-500 uppercase tracking-wider">Qty</span>
+                                                  <span className="font-semibold text-gray-800 tabular-nums whitespace-nowrap">{qty}</span>
+                                              </div>
+                                              <div className="flex justify-between text-xs">
+                                                  <span className="font-bold text-gray-500 uppercase tracking-wider">Rate</span>
+                                                  <span className="font-semibold text-gray-800 tabular-nums whitespace-nowrap">{formatCurrency.format(rate)}</span>
+                                              </div>
+                                              <div className="flex justify-between text-xs">
+                                                  <span className="font-bold text-gray-500 uppercase tracking-wider">Amount</span>
+                                                  <span className="font-bold text-gray-900 tabular-nums whitespace-nowrap">{formatCurrency.format(amount)}</span>
+                                              </div>
+                                          </div>
+                                      </div>
+                                  </div>
+                                );
+                            })}
                         </div>
                     </div>
-
-                    {/* Totals */}
-                    <div className="flex justify-end mt-4 mb-8 z-10 relative">
+<div className="flex justify-end mt-4 mb-8 z-10 relative">
                         <div className="w-full sm:w-5/12 space-y-3">
                             <div className="flex justify-between text-sm"><span className="font-bold text-gray-700">Subtotal</span><span className="font-bold text-gray-900">{formatCurrency.format(selectedEstimateForDoc.subtotal || selectedEstimateForDoc.amount)}</span></div>
                             {selectedEstimateForDoc.discount ? (<div className="flex justify-between text-sm text-emerald-600"><span className="font-bold">Discount</span><span className="font-bold">-{formatCurrency.format(selectedEstimateForDoc.discount)}</span></div>) : null}
